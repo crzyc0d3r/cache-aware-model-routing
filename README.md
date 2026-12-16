@@ -1,15 +1,13 @@
-# cache-aware-model-routing
+# Cache-aware model routing
 
 A cost simulator showing why a cheaper model does not imply a cheaper turn.
 
-Model routing looks like a free cost lever: score each incoming prompt for
-difficulty and send the easy ones to a cheaper model. The catch is prompt
-caching. Providers bill cache-hit input tokens at ~10% of the base rate, but
-the cache belongs to one model — switch models mid-session and the new model
-must cold-prefill the entire transcript at full price. With a 60,000-token
-history and a 200-token instruction, staying on a $5/M model with a warm
-cache costs $0.031 while switching to a $1/M model costs $0.060: the model
-with 5x cheaper tokens produces a bill roughly 2x larger.
+A warm prompt cache can outweigh a lower per-token price. In this simulation,
+reading cached history costs 10% of the model’s base input rate. A switch
+to a model with a cold cache requires processing the entire history again.
+With 60,000 history tokens and 200 new tokens, staying on the USD 5 per
+million model costs USD 0.031. Switching to the USD 1 per million model
+costs about USD 0.060.
 
 This project turns that arithmetic into runnable code: the closed-form
 break-even condition, the worked example, and a full synthetic agent session
@@ -18,30 +16,40 @@ and cache-aware routing that only switches where the session's cache is
 already broken — e.g. right after a compaction — or where the turn genuinely
 wins).
 
-## The math
+## Input cost and break-even point
 
-With history `H`, new tokens `N`, strong-model input price `Ps`, and cheap
-input price `Pc`:
+Let $`H`$ and $`N`$ count history and new tokens, respectively. The two
+input rates $`P_s`$ and $`P_c`$ are in dollars per million tokens.
+The costs below are in dollars.
 
-- Staying warm costs `0.1 * Ps * H + Ps * N`
-- Switching costs `Pc * (H + N)` (nothing is warm on the new model)
+```math
+C_{\mathrm{stay}}=\frac{P_s(0.1H+N)}{10^6},\qquad C_{\mathrm{switch}}=\frac{P_c(H+N)}{10^6}
+```
 
-Equating gives the break-even ratio `H/N = (Ps - Pc) / (Pc - 0.1 * Ps)` — for
-the $5/M vs $1/M pair modeled here that is **8**: switching pays only while
-the history is under 8x the new input. A separate output-side break-even
-computes how many output tokens the cheap model must produce (at its lower
-output rate) to claw back the cold-prefill penalty (~1,450 tokens in the
-worked example).
+If the cheaper model’s cold input rate exceeds the strong model’s cached
+rate, the two input costs are equal when
+
+```math
+\frac{H}{N}=\frac{P_s-P_c}{P_c-0.1P_s}
+```
+
+For the example rates, the ratio is **8**. Switching saves on input when
+the history is shorter than eight times the new input. If the cheaper
+model’s cold rate is at or below the cached rate, the function returns
+infinity because there is no finite crossover.
+
+A separate output calculation finds how many cheaper output tokens would
+offset the cold-prefill penalty (about 1,450 in the worked example).
 
 ## Code map
 
 | File | Responsibility |
 |---|---|
-| `pricing.py` | Model price table and per-turn input/output cost primitives, including the 10% cached-input rate |
-| `breakeven.py` | Closed-form break-even conditions: history/input ratio and output-token threshold |
-| `session.py` | Session model: turns, history growth, compaction, and per-model prompt-cache state; synthetic agent-session generator |
-| `router.py` | The three routing policies (`AlwaysStrong`, `NaivePerPromptRouter`, `CacheAwareRouter`) |
-| `main.py` | Entry point: runs the worked example, the break-even tables, and the policy comparison |
+| [`pricing.py`](pricing.py) | Model price table and per-turn input/output cost primitives, including the 10% cached-input rate |
+| [`breakeven.py`](breakeven.py) | Closed-form break-even conditions: history/input ratio and output-token threshold |
+| [`session.py`](session.py) | Session model: turns, history growth, compaction, and per-model prompt-cache state; synthetic agent-session generator |
+| [`router.py`](router.py) | The three routing policies (`AlwaysStrong`, `NaivePerPromptRouter`, `CacheAwareRouter`) |
+| [`main.py`](main.py) | Entry point: runs the worked example, the break-even tables, and the policy comparison |
 
 `main.py` drives everything: it builds turns with `session.py`, hands them to
 each policy in `router.py`, which prices every turn through `pricing.py` and
@@ -49,20 +57,7 @@ consults `breakeven.py` for switch decisions.
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    A[Incoming turn] --> B{Hard prompt?}
-    B -- yes --> S[Strong model<br/>warm cache]
-    B -- no --> C{Cache already broken?<br/>compaction / reset}
-    C -- yes --> H[Cheap model<br/>switch is free]
-    C -- no --> D{History / new input<br/>&lt; break-even ratio?}
-    D -- yes --> H
-    D -- no --> E{Expected output ><br/>output break-even?}
-    E -- yes --> H
-    E -- no --> S
-    S --> F[Bill: 0.1·Ps·H + Ps·N]
-    H --> G[Bill: Pc·(H+N) if cold]
-```
+![Cache-aware model routing · Architecture and data flow](docs/architecture.svg)
 
 ## Run
 
@@ -72,7 +67,7 @@ python main.py
 
 No dependencies beyond the Python 3.10+ standard library.
 
-Expected highlights: the worked example prints $0.031 (stay) vs $0.060
+Expected highlights: the worked example prints USD 0.031 (stay) vs USD 0.060
 (switch); the break-even table flips from "switch" to "stay" at 1,600 tokens
 of history for a 200-token instruction; and in the 30-turn session the naive
 per-prompt router costs ~16% MORE than never routing at all, while the
